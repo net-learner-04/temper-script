@@ -1,42 +1,81 @@
-import time, sys, os, subprocess as sub
-from rich.console import Console
-from rich.live import Live
+"""Terminal monitor. No privilege escalation is performed by the program."""
+
+import argparse
+from datetime import date
+import sys
+import time
+
 from collectors import all_dev_temp
-from logger import create_log_dir, delete_old_log, write_log
-from display import render
 from config import INTERVAL
+import logger
+
+try:
+    from rich.console import Console, Group
+    from rich.live import Live
+    from rich.text import Text
+    from display import render
+except ImportError:
+    Console = None
 
 
-def root_check():
-    '''A function to check if the program is running with root privileges'''
-    sub.run(["clear"])
-    if os.getuid() != 0:
-        print("Run as root.")
-        sys.exit(os.EX_NOPERM)
+def _sample(log_enabled, last_cleanup):
+    warnings = []
+    readings = all_dev_temp(warnings)
+    if log_enabled and readings:
+        try:
+            logger.create_log_dir()
+            today = date.today()
+            if last_cleanup != today:
+                warnings.extend(logger.delete_old_log())
+                last_cleanup = today
+            warnings.extend(logger.write_log(readings))
+        except OSError as exc:
+            warnings.append(f"CSV logging unavailable: {exc}")
+    return readings, warnings, last_cleanup
 
 
-def start():
-    '''After initialization, periodically update 
-    the real-time temperature table using 'Rich Live'.'''
-    root_check()
+def _plain(readings, warnings):
+    lines = [f"{device}: {temp:.1f} C" for device, temp in readings.items()]
+    if not lines:
+        lines.append("No temperature data available.")
+    lines.extend(f"Warning: {message}" for message in warnings)
+    print("\n".join(lines), flush=True)
 
-    create_log_dir()
-    delete_old_log()
 
-    print("Device temperature measurement has started.")
-
-    console = Console()
-
+def start(once=False, log_enabled=True):
+    """Keep probing so that hot-plugged and temporarily unavailable devices recover."""
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+    console = Console() if Console is not None else None
+    live = None
+    last_cleanup = None
     try:
-        with Live(console=console, refresh_per_second=1) as live:
-            while True:
-                all_temps = all_dev_temp()
-                write_log(all_temps)
-                live.update(render(all_temps))
-                time.sleep(INTERVAL)
+        if not once and console is not None and console.is_terminal:
+            live = Live(console=console, auto_refresh=False)
+            live.start()
+        while True:
+            readings, warnings, last_cleanup = _sample(log_enabled, last_cleanup)
+            if console is None or (not once and live is None):
+                _plain(readings, warnings)
+            else:
+                frame = Group(render(readings), *(Text(msg, style="yellow") for msg in warnings))
+                if live is None:
+                    console.print(frame)
+                else:
+                    live.update(frame, refresh=True)
+            if once:
+                return 0 if readings else 1
+            time.sleep(max(0.1, INTERVAL))
     except KeyboardInterrupt:
-        print("Monitoring stopped.")
+        return 0
+    finally:
+        if live is not None:
+            live.stop()
 
 
 if __name__ == "__main__":
-    start()
+    parser = argparse.ArgumentParser(description="Monitor available temperature sensors.")
+    parser.add_argument("--once", action="store_true", help="Show one sample and exit")
+    parser.add_argument("--no-log", action="store_true", help="Do not write or clean up CSV files")
+    args = parser.parse_args()
+    sys.exit(start(once=args.once, log_enabled=not args.no_log))
