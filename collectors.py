@@ -1,51 +1,79 @@
+import glob
+import json
+import re
 import subprocess as sub
-import psutil, glob, re, json
+from pathlib import Path
+
+import psutil
 
 
 def cpu_temp():
-    '''Use 'psutil' to collect CPU core and 
-    package temperatures and return them as a dictionary.'''
-    datas = psutil.sensors_temperatures()
-    return_datas = dict()
+    """Collect Intel and AMD CPU readings without including GPU sensors."""
+    sensors = psutil.sensors_temperatures()
+    readings = {}
+    for chip in ("coretemp", "k10temp", "cpu_thermal"):
+        for index, sensor in enumerate(sensors.get(chip, [])):
+            if sensor.current is None:
+                continue
+            name = sensor.label or chip
+            if name in readings:
+                name = f"{chip} {name} {index}"
+            readings[name] = sensor.current
+    return readings
 
-    for data in datas.get("coretemp", []):
-        return_datas[data.label] = data.current
 
-    return return_datas
+def _drive_temperature(result):
+    """Prefer smartctl's decoded temperature over a vendor-specific raw value."""
+    current = result.get("temperature", {}).get("current")
+    if current is not None:
+        return current
+    nvme = result.get("nvme_smart_health_information_log", {})
+    if nvme.get("temperature") is not None:
+        return nvme["temperature"]
+
+    attributes = result.get("ata_smart_attributes", {}).get("table", [])
+    for name in ("Temperature_Celsius", "Airflow_Temperature_Cel"):
+        for attribute in attributes:
+            if attribute.get("name") != name:
+                continue
+            raw = attribute.get("raw", {})
+            # A raw integer can pack min/max readings alongside the current one.
+            match = re.match(r"^(-?\d{1,3})\b", str(raw.get("string", raw.get("value"))))
+            if match:
+                return int(match.group(1))
+    return None
 
 
 def ssd_temp():
-    '''Collect NVMe device temperatures using 'smartctl' 
-    and return them as a dictionary.'''
-    dev_files = glob.glob("/dev/nvme*")
-    p = re.compile('/dev/nvme\d+$')
+    """Query one NVMe controller per drive and whole non-rotating sd devices."""
+    dev_files = glob.glob("/dev/nvme*") + glob.glob("/dev/sd*")
     return_datas = dict()
 
     for dev in sorted(dev_files):
-        m = re.match(p, dev)
-        if not m:
+        if not re.fullmatch(r"/dev/(nvme\d+|sd[a-z]+)", dev):
             continue
+        if dev.startswith("/dev/sd"):
+            rotational = Path("/sys/block") / Path(dev).name / "queue/rotational"
+            try:
+                if rotational.read_text().strip() == "1":
+                    continue
+            except OSError:
+                # Some environments expose the device without its sysfs entry.
+                pass
 
         try:
-            json_data = sub.run(["smartctl", "-A", "--json", m.group()]
-                                , capture_output=True
-                                , text=True)
-            
-            if json_data.returncode == 0:
-                result = json.loads(json_data.stdout)
-                # NVMe method.
-                if "nvme_smart_health_information_log" in result:
-                    temp = result["nvme_smart_health_information_log"]["temperature"]
-                    return_datas[result["device"]["name"]] = temp
-                # SATA method.
-                elif "ata_smart_attributes" in result:
-                    attributes = result["ata_smart_attributes"]["table"]
-                    for attribute in attributes:
-                        if attribute.get("name") in ["Temperature_Celsius", "Airflow_Temperature_Cel"]:
-                            temp = attribute["raw"]["value"]
-                            return_datas[result["device"]["name"]] = temp
+            json_data = sub.run(
+                ["smartctl", "-A", "--json", dev], capture_output=True, text=True
+            )
+            # SMART health warnings can accompany valid temperature data.
+            if json_data.returncode < 0 or json_data.returncode & 3:
+                continue
+            temp = _drive_temperature(json.loads(json_data.stdout))
+            if isinstance(temp, (int, float)):
+                return_datas[dev] = temp
         except FileNotFoundError:
             print("The smartctl package is not installed.")
+            break
         except PermissionError as e:
             print(f"You do not have permission: {e}")
         except json.JSONDecodeError as e:
