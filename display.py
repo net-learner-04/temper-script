@@ -143,13 +143,8 @@ def render(dev_temps):
 
     current_time = datetime.now().strftime("%H:%M:%S")
 
-    header = Text()
-    header.append("DEVICE TEMPERATURE\n", style="bold cyan")
-    header.append(
-        f"Last update: {current_time}",
-        style="dim",
-    )
-    
+    header = Text(f"Last update: {current_time}", style="dim")
+
     device_table = create_device_table(dev_temps)
 
     summary = create_summary(dev_temps)
