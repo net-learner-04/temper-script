@@ -65,6 +65,23 @@ class CollectorTests(unittest.TestCase):
             ["/dev/sdaa1", "/dev/sdaa"], []]
         self.assertEqual(collectors._drives(), ["/dev/nvme0", "/dev/nvme2n1", "/dev/sdaa"])
 
+    def test_each_sample_refreshes_drive_temperature(self):
+        collectors.shutil.which.return_value = "smartctl"
+        for device in ("/dev/sda", "/dev/nvme0"):
+            with self.subTest(device=device), patch.object(collectors, "_drives", return_value=[device]):
+                def reading(temp):
+                    if device == "/dev/nvme0":
+                        return response({"nvme_smart_health_information_log": {"temperature": temp}})
+                    return response({"ata_smart_attributes": {"table": [
+                        {"id": 194, "name": "Temperature_Celsius", "raw": {"value": temp}}
+                    ]}})
+
+                samples = [reading(40), reading(41), response({}), reading(39)]
+                with patch.object(collectors, "_run", side_effect=samples) as run:
+                    actual = [collectors.ssd_temp().get(device) for _ in samples]
+                self.assertEqual(actual, [40, 41, None, 39])
+                self.assertEqual(run.call_count, len(samples))
+
     def test_drives_fail_independently(self):
         devices = ["/dev/nvme0", "/dev/sda", "/dev/sdb", "/dev/sdc", "/dev/sdd"]
         collectors.shutil.which.side_effect = lambda tool: tool == "smartctl"
@@ -124,6 +141,16 @@ class CollectorTests(unittest.TestCase):
 
 
 class MonitorTests(unittest.TestCase):
+    @unittest.skipIf(main.Console is None, "Rich is optional")
+    def test_display_keeps_update_time_without_title(self):
+        output = StringIO()
+        console = main.Console(file=output, width=80)
+        console.print(main.render({"Tctl": 26.75, "amdgpu edge": 27, "/dev/sda": 40}))
+        text = output.getvalue()
+        self.assertIn("Last update:", text)
+        self.assertNotIn("DEVICE TEMPERATURE", text)
+        self.assertIn("40.0", next(line for line in text.splitlines() if "sda" in line))
+
     def test_read_only_logs_do_not_hide_readings(self):
         with patch.object(main, "all_dev_temp", return_value={"Tctl": 29}), \
              patch.object(logger, "create_log_dir", side_effect=PermissionError("read-only")), \
