@@ -1,106 +1,105 @@
 # temper-script
 
-A lightweight terminal tool for real-time monitoring of CPU and NVMe/SSD temperatures on Linux, with CSV logging and a live temperature display powered by [Rich](https://github.com/Textualize/rich).
+Monitor the CPU, GPU, drives and other temperature sensors visible to your operating system. Linux is the primary target. The monitor works with partial readings and reports unavailable devices separately.
 
-## Features
+## Quick start
 
-* **CPU temperature** — reads core/package temperatures via `psutil`
-* **SSD/NVMe temperature** — reads drive temperatures via `smartctl`
-* **Live temperature table** — updates device temperatures and status in-place in the terminal
-* **Temperature status** — displays `NORMAL`, `WARM`, `HOT`, or `CRITICAL` based on configurable temperature thresholds
-* **CSV logging** — temperatures are logged per device, per day, under `logs/`
-* **Automatic log rotation** — logs older than `KEEP_DAYS` are deleted on startup
-
-## Requirements
-
-* Linux
-* Python 3
-* Root privileges (required to read sensor/SMART data)
-* [`smartmontools`](https://www.smartmontools.org/) installed (provides the `smartctl` command)
-* Python packages: `psutil`, `rich`
-
-Install Python dependencies:
+Use Python 3.9 or later. Start with a single sample as your regular user. This command leaves the CSV directory untouched.
 
 ```bash
-pip install -r requirements.txt
+python3 main.py --once --no-log
 ```
 
-Install `smartmontools`:
+Install the recommended Python packages to get the Rich terminal display and psutil sensor discovery.
+
+```bash
+python3 -m pip install -r requirements.txt
+python3 main.py
+```
+
+Press Ctrl+C to stop. Use `--no-log` for live readings without writing CSV files. Use `--once` to print one sample and return status 0 if any reading was available, or 1 if none were available. Without Rich, the program prints plain text. Continuous output redirected to a file or pipe also uses plain text.
+
+## Do I need sudo?
+
+The program never requests elevated privileges. Many [Linux hardware monitoring files](https://docs.kernel.org/hwmon/sysfs-interface.html) are readable by regular users. If you see CPU or GPU temperatures but a drive reports `SMART access denied`, your account lacks access to that device.
+
+For SMART readings on Rocky Linux, install smartmontools if needed.
 
 ```bash
 sudo dnf install smartmontools
 ```
 
-## Usage
-
-Run the program as root:
+To check the affected drive directly, replace `/dev/sda` with your device.
 
 ```bash
-sudo python3 main.py
+sudo smartctl -A --json /dev/sda
 ```
 
-Press `Ctrl+C` to stop monitoring.
+If you trust the checkout, you can compare the full monitor's readings under sudo without creating root-owned CSV files.
 
-## Configuration
-
-Settings can be changed in `config.py`:
-
-| Variable          | Description                          |  Default |
-| ----------------- | ------------------------------------ | -------: |
-| `LOG_DIR`         | Directory where CSV logs are stored  | `./logs` |
-| `KEEP_DAYS`       | Number of days to keep old log files |      `7` |
-| `INTERVAL`        | Refresh interval in seconds          |      `1` |
-| `TEMP_NORMAL_MAX` | Upper limit for `NORMAL` status (°C) |     `60` |
-| `TEMP_WARM_MAX`   | Upper limit for `WARM` status (°C)   |     `75` |
-| `TEMP_HOT_MAX`    | Upper limit for `HOT` status (°C)    |     `90` |
-
-Temperature status is determined as follows:
-
-| Temperature     | Status     |
-| --------------- | ---------- |
-| `< 60°C`        | `NORMAL`   |
-| `60°C – < 75°C` | `WARM`     |
-| `75°C – < 90°C` | `HOT`      |
-| `≥ 90°C`        | `CRITICAL` |
-
-## Project Structure
-
-```text
-.
-├── main.py         # Entry point; runs the live monitoring loop
-├── collectors.py   # Collects CPU and SSD/NVMe temperatures
-├── logger.py       # Handles CSV logging, reading, and log rotation
-├── display.py      # Renders the Rich temperature table and status
-└── config.py       # Configuration constants
+```bash
+sudo python3 main.py --once --no-log
 ```
 
-## Logging
+The system Python used by sudo may have different packages from your virtual environment. Elevated access cannot expose sensors that hardware, firmware, an adapter, a VM or a container does not provide.
 
-Temperature data is stored as CSV files under the `logs/` directory.
+## Sensor sources
 
-Each device has its own daily log file:
+| Source | What the program reads |
+| --- | --- |
+| psutil | Available temperature groups, including Intel `coretemp`, AMD `k10temp`, `amdgpu`, ARM and board sensors |
+| Linux sysfs | Hardware monitoring files when psutil returns no readings, plus thermal zones when a known CPU group is missing |
+| NVIDIA | `nvidia-smi` when available and NVIDIA readings are missing from psutil |
+| smartctl | NVMe controllers or a namespace fallback, plus whole `sd*` and `hd*` drives. The monitor requests a [standby check](https://manpages.debian.org/bookworm/smartmontools/smartctl.8.en.html) for non-NVMe drives |
 
-```text
-logs/
-├── cpu_thermal_2026-09-26.csv
-├── nvme0_2026-09-26.csv
-└── ...
+The monitor skips partitions, invalid readings and devices without temperature data. Each external command has a four-second timeout. Up to four SMART requests run in parallel. Probes can take longer than the configured refresh interval. USB bridges, RAID controllers and virtual disks may require device-specific tools.
+
+### Comparing readings
+
+Compare the same sensor at approximately the same time. On an AMD system, `Tctl` is a CPU reading and `amdgpu_edge` is a GPU reading. A row such as `sda` reports the drive's SMART temperature. The summary maximum includes all displayed devices.
+
+To check a drive directly, run the matching command below. For SATA, compare the raw Celsius reading, not the normalized SMART health score. For NVMe, compare the composite temperature with the controller reading.
+
+```bash
+sudo smartctl -A /dev/sda | grep -Ei 'temperature|airflow'
+sudo smartctl -A /dev/nvme0 | grep -i 'temperature'
 ```
 
-Each CSV file contains the timestamp and temperature:
+The monitor queries SMART on each sample and does not reuse a missing reading. A constant result can come from the drive itself. Displaying one decimal place does not increase the sensor's precision.
+
+### Platform limits
+
+Other operating systems can use available psutil sensors or `nvidia-smi`. Linux sysfs and Linux drive discovery require Linux. If no source provides temperatures, the monitor displays a diagnostic and continues polling in live mode.
+
+## Logging and configuration
+
+Each device gets a daily CSV file under `logs/` beside the script, such as `logs/Tctl_2026-09-26.csv` or `logs/sda_2026-09-26.csv`.
 
 ```csv
 timestamp,temperature
-2026-09-26 19:00:01,52.0
-2026-09-26 19:00:02,53.0
-2026-09-26 19:00:03,54.0
+2026-09-26 19:30:01,28.625
+2026-09-26 19:30:02,29.0
 ```
 
-Logs older than `KEEP_DAYS` are automatically deleted when the program starts.
+Files roll over at local midnight. Cleanup runs on the first logged sample of each day. If an existing log belongs to root or the directory is read-only, the monitor reports the write error and keeps displaying readings. Use `--no-log` to skip both writing and cleanup.
 
-## Notes
+Edit `config.py` to customize the defaults.
 
-* The tool must be run as root, since reading CPU sensors and SMART data typically requires elevated privileges.
-* `smartmontools` must be installed for SSD/NVMe temperature detection.
-* The display shows the current temperature and status for each detected device.
-* Temperature thresholds can be adjusted in `config.py`.
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `LOG_DIR` | `./logs` | CSV directory |
+| `KEEP_DAYS` | 7 | Retain this many calendar days including today. Set to 0 to disable cleanup |
+| `INTERVAL` | 1 | Seconds between the end of a sample and the next probe |
+| `TEMP_NORMAL_MAX` | 60 | Rich display changes from NORMAL to WARM at this temperature in °C |
+| `TEMP_WARM_MAX` | 75 | WARM to HOT |
+| `TEMP_HOT_MAX` | 90 | HOT to CRITICAL |
+
+The color thresholds are shared display settings. Check each device's specifications when choosing limits.
+
+## Tests
+
+The offline tests use simulated sensors and temporary logs. They require no hardware, root access or network connection.
+
+```bash
+python3 -m unittest -v
+```
